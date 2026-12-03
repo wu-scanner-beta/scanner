@@ -1,6 +1,6 @@
 /* 伍線譜樂譜掃描 — 主程式（內部資料名稱 cocoscan 維持不變，避免舊資料遺失） */
 'use strict';
-const APP_VER = '6.2.8'; // 完整版號，每次打包都要改（說明見「版本、更新日誌」那段）
+const APP_VER = '6.3'; // 完整版號，每次打包都要改（說明見「版本、更新日誌」那段）
 const $ = (s) => document.querySelector(s);
 const FULL = [[0, 0], [1, 0], [1, 1], [0, 1]];
 const MODES = [
@@ -1115,11 +1115,36 @@ $('#fileCamera').addEventListener('change', async (e) => {
   }
 });
 
+/* 6.3：「從相簿匯入」改名「匯入」，也能選 PDF（作者：老師傳來的 PDF 樂譜、掃描機掃好的檔案也能放進來整理）。
+   照片照舊（先做完照片，再一個一個 PDF）；PDF 每個檔先跳選頁畫面（預設全選），選好的頁用 PDF.js 畫成 300 dpi 的 JPEG（長邊最多 4096，
+   iPhone 網頁畫布的上限），整頁、不框選、雙頁模式也不拆；在主畫面匯入（新文件）時，用第一個 PDF 的檔名當文件名稱 */
+const isPdfFile = (f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '');
 $('#fileGallery').addEventListener('change', async (e) => {
-  const files = [...e.target.files];
-  if (!files.length) return;
-  let docId = cameraTarget;
-  if (!docId) docId = (await createDoc()).id;
+  const all = [...e.target.files];
+  if (!all.length) return;
+  const files = all.filter((f) => !isPdfFile(f)), pdfs = all.filter(isPdfFile);
+  let docId = cameraTarget, newDoc = false;
+  if (!docId) { docId = (await createDoc()).id; newDoc = true; }
+  const after = [];
+  if (files.length) after.push(await importImages(files, docId));
+  let named = !newDoc;
+  for (const f of pdfs) {
+    const n = await pdfImport(f, docId);
+    if (n > 0 && !named) { named = true; await renameDocTo(docId, f.name.replace(/\.pdf$/i, '').trim()); }
+  }
+  unbusy();
+  const doc = await DB.get('docs', docId);
+  if (newDoc && doc && !doc.pageIds.length) { await deleteEmptyDoc(docId); return; } // 只選了 PDF 又全部取消：不留空文件
+  openDoc(docId, current !== 'doc');
+  for (const f of after) if (f) f();
+});
+async function renameDocTo(docId, title) {
+  if (!title) return;
+  await docEdit(async () => { const d = await DB.get('docs', docId); if (!d) return; d.title = title; d.updated = Date.now(); await DB.put('docs', d); });
+}
+async function deleteEmptyDoc(docId) { try { const d = await DB.get('docs', docId); if (d && !d.pageIds.length) await DB.del('docs', docId); } catch (_) {} if (current === 'home') renderHomeSoon(); }
+// 照片匯入（6.2.8 以前的做法，原封不動搬過來）；回傳最後要顯示提示的函式
+async function importImages(files, docId) {
   const useAI = await aiAutoOn(), spread = !!settings.spread, useTeed = spread && (useAI || (await aiCached())); // 6.0
   let rejected = 0, aiErr = null, tdone = 0, smiss = 0, souter = 0;
   // 4.2.2：開著自動 AI 框選時，和 4.2.1 的批次框選一樣先暫停頁面處理、全部框完再處理（相簿照片解析度高，一邊框一邊處理容易閃退）
@@ -1146,12 +1171,114 @@ $('#fileGallery').addEventListener('change', async (e) => {
   }
   } finally { if (hold) { if (useAI) aiBatchMark(false); releaseQueue(); aiReleaseSoon(); } }
   unbusy();
-  openDoc(docId, current !== 'doc');
-  if (smiss) { toast(files.length === 1 ? spreadMiss({ outer: souter ? false : undefined }) : `${smiss} 張找不到書溝或書的範圍，已從中間分成兩頁（✂）`); return; }
-  if (aiErr) toast('AI 框選失敗：' + aiErr);
-  else if (rejected) toast((files.length === 1 ? 'AI 判斷不適合，保留原框' : `${rejected} 張 AI 判斷不適合，保留原框`) + teedCount(tdone));
-  else if (teedCount(tdone)) toast(`AI 框選完成${teedCount(tdone)}`); // 5.0
-});
+  return () => {
+    if (smiss) { toast(files.length === 1 ? spreadMiss({ outer: souter ? false : undefined }) : `${smiss} 張找不到書溝或書的範圍，已從中間分成兩頁（✂）`); return; }
+    if (aiErr) toast('AI 框選失敗：' + aiErr);
+    else if (rejected) toast((files.length === 1 ? 'AI 判斷不適合，保留原框' : `${rejected} 張 AI 判斷不適合，保留原框`) + teedCount(tdone));
+    else if (teedCount(tdone)) toast(`AI 框選完成${teedCount(tdone)}`); // 5.0
+  };
+}
+
+/* ---------- 6.3 PDF 匯入（PDF.js 5.4.624 legacy 版，放在 lib/pdf/；第一次用才載入，Service Worker 會存起來離線可用） ---------- */
+const PDF_DPI = 300, PDF_MAX = 4096; // 作者選 300 dpi；長邊上限 4096（A3、海報這種大頁自動降一點，iPhone 才不會閃退）
+let pdfjsLib = null;
+async function pdfLib() {
+  if (!pdfjsLib) {
+    pdfjsLib = await import(new URL('lib/pdf/pdf.min.mjs', location.href).href);
+    pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('lib/pdf/pdf.worker.min.mjs', location.href).href;
+  }
+  return pdfjsLib;
+}
+async function pdfOpen(file) {
+  const lib = await pdfLib(), base = new URL('lib/pdf/', location.href).href;
+  const data = new Uint8Array(await file.arrayBuffer());
+  return lib.getDocument({ data, cMapUrl: base + 'cmaps/', cMapPacked: true, standardFontDataUrl: base + 'standard_fonts/', wasmUrl: base + 'wasm/', iccUrl: base + 'iccs/', isEvalSupported: false }).promise;
+}
+// 把一頁畫到畫布上：寬（以 PDF 點為單位、72 點＝1 吋）乘上縮放
+async function pdfRender(page, scale) {
+  const vp = page.getViewport({ scale });
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(vp.width)); c.height = Math.max(1, Math.round(vp.height));
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); // 透明的地方當白紙
+  await page.render({ canvasContext: g, viewport: vp, background: 'rgb(255,255,255)' }).promise;
+  return c;
+}
+function pdfScale(page) {
+  const v = page.getViewport({ scale: 1 });
+  return Math.min(PDF_DPI / 72, PDF_MAX / Math.max(v.width, v.height));
+}
+// 選頁畫面：縮圖格子，預設全選；回傳選到的頁碼（1 起算）陣列，取消回傳 null
+function pdfPickPages(pdf, name) {
+  return new Promise((res) => {
+    const n = pdf.numPages, sel = new Set(Array.from({ length: n }, (_, i) => i + 1));
+    let done = false, stop = false;
+    const fin = (v) => { if (done) return; done = true; stop = true; res(v); };
+    const cells = Array.from({ length: n }, (_, i) => `<button class="pdfp on" data-p="${i + 1}"><span class="pdfth"></span><b>${i + 1}</b></button>`).join('');
+    openSheet(`<h3 style="margin-bottom:4px">選擇要匯入的頁面</h3>
+      <div class="note" style="margin:0 4px 8px;font-size:13px;word-break:break-all">${esc(name)}・共 ${n} 頁</div>
+      <div style="display:flex;gap:8px;margin:0 2px 8px"><button class="chip" id="pdfAll">全選</button><button class="chip" id="pdfNone">全不選</button></div>
+      <div class="pdfgrid">${cells}</div>
+      <button class="bigbtn" id="pdfOk" style="width:100%;margin-top:10px"></button>
+      <button class="bigbtn alt" id="pdfNo" style="width:100%;margin-top:8px">取消</button>`, (s) => {
+      const ok = s.querySelector('#pdfOk');
+      const upd = () => { ok.textContent = sel.size ? `匯入 ${sel.size} 頁` : '請至少選一頁'; ok.disabled = !sel.size; s.querySelectorAll('.pdfp').forEach((b) => b.classList.toggle('on', sel.has(+b.dataset.p))); };
+      s.querySelectorAll('.pdfp').forEach((b) => b.onclick = () => { const p = +b.dataset.p; if (sel.has(p)) sel.delete(p); else sel.add(p); upd(); });
+      s.querySelector('#pdfAll').onclick = () => { for (let i = 1; i <= n; i++) sel.add(i); upd(); };
+      s.querySelector('#pdfNone').onclick = () => { sel.clear(); upd(); };
+      ok.onclick = () => { sheetOnClose = null; closeSheet(); fin([...sel].sort((a, b) => a - b)); };
+      s.querySelector('#pdfNo').onclick = () => { sheetOnClose = null; closeSheet(); fin(null); };
+      upd();
+      // 縮圖一張一張畫（小圖、畫完就放掉頁面資料），使用者不用等畫完就能選
+      (async () => {
+        for (let i = 1; i <= n && !stop; i++) {
+          try {
+            const page = await pdf.getPage(i);
+            const v = page.getViewport({ scale: 1 });
+            const c = await pdfRender(page, 150 / Math.max(v.width, v.height));
+            page.cleanup();
+            const box = s.querySelector(`.pdfp[data-p="${i}"] .pdfth`);
+            if (!box || stop) break;
+            box.appendChild(c);
+          } catch (e) { console.warn('pdf thumb', e); }
+        }
+      })();
+    });
+    sheetOnClose = () => fin(null);
+  });
+}
+// 一個 PDF：選頁 → 一頁一頁畫成 JPEG 存起來（整頁、不框選、不拆雙頁）；回傳加了幾頁
+async function pdfImport(file, docId) {
+  let pdf;
+  unbusy(); busy('開啟 PDF…');
+  try { pdf = await pdfOpen(file); }
+  catch (e) {
+    unbusy();
+    toast(e && e.name === 'PasswordException' ? `「${file.name}」有密碼保護，無法匯入` : `「${file.name}」無法開啟：${(e && e.message) || e}`);
+    return 0;
+  }
+  unbusy();
+  const pages = await pdfPickPages(pdf, file.name);
+  if (!pages || !pages.length) { pdf.destroy(); return 0; }
+  let added = 0;
+  busyProg(`匯入 PDF 中… 1 / ${pages.length}`, 0); // 選完馬上顯示進度（等正在處理的那一頁做完時也看得到）
+  await holdQueue(); // 先畫完再做頁面處理，同時只留一張大圖（iPhone 記憶體）
+  try {
+    for (let k = 0; k < pages.length; k++) {
+      busyProg(`匯入 PDF 中… ${k + 1} / ${pages.length}`, k / pages.length);
+      try {
+        const page = await pdf.getPage(pages[k]);
+        const c = await pdfRender(page, pdfScale(page));
+        page.cleanup();
+        const blob = await toBlob(c, 'image/jpeg', 0.95);
+        c.width = c.height = 0; // 大圖馬上放掉
+        await addPage(docId, blob, FULL, null, false);
+        added++;
+      } catch (e) { console.warn('pdf page', e); toast(`第 ${pages[k]} 頁匯入失敗：${(e && e.message) || e}`); }
+    }
+  } finally { releaseQueue(); unbusy(); pdf.destroy(); }
+  return added;
+}
 
 /* ---------- 即時掃描 ---------- */
 const live = { running: false };
@@ -4003,7 +4130,7 @@ function addSheet() {
   openSheet(`<h3>新增頁面</h3>
     <button class="srow" data-s="live">${ICON.live}<span>即時掃描<span class="sub">對準文件自動拍攝，可連續多頁</span></span></button>
     <button class="srow" data-s="camera">${ICON.camera}<span>高畫質拍照<span class="sub">使用手機相機全解析度，畫質最清楚</span></span></button>
-    <button class="srow" data-s="gallery">${ICON.gallery}<span>從相簿匯入<span class="sub">可一次選取多張</span></span></button>`, (s) => {
+    <button class="srow" data-s="gallery">${ICON.gallery}<span>匯入<span class="sub">相簿照片或 PDF 檔，可一次選取多個</span></span></button>`, (s) => {
     s.querySelectorAll('.srow').forEach((b) => b.onclick = () => { closeSheet(); startSource(b.dataset.s, state.docId); });
   });
 }
@@ -4986,7 +5113,7 @@ $('#btnSettings').onclick = () => {
     <div class="seg" id="setMode">${MODES.map((m) => `<button data-k="${m.id}" class="${settings.mode === m.id ? 'on' : ''}">${m.name}</button>`).join('')}</div>
     <div class="switch"><span>即時掃描自動拍攝<small>文件穩定約 1 秒後自動按快門</small></span><button class="tg ${settings.autoShutter ? 'on' : ''}" data-k="autoShutter"></button></div>
     <div class="switch"><span>拍照後先確認裁切<small>高畫質拍照後進入四角微調畫面</small></span><button class="tg ${settings.confirmCrop ? 'on' : ''}" data-k="confirmCrop"></button></div>
-    <div class="switch"><span>✨ 自動 AI 框選<small id="aiStat">即時掃描、高畫質拍照、相簿匯入都自動用 AI 框選紙張</small></span><button class="tg ${settings.autoAI ? 'on' : ''}" id="setAuto"></button></div>
+    <div class="switch"><span>✨ 自動 AI 框選<small id="aiStat">即時掃描、高畫質拍照、匯入照片都自動用 AI 框選紙張</small></span><button class="tg ${settings.autoAI ? 'on' : ''}" id="setAuto"></button></div>
     <div class="switch"><span>倒數拍攝<small>即時掃描偵測不到框選範圍時，拿穩後倒數 3 秒自動拍下（只在自動拍攝時）</small></span><button class="tg ${settings.countdown ? 'on' : ''}" data-k="countdown"></button></div>
     <div class="switch"><span>拍攝動畫<small id="animNote">即時掃描拍下時的攤平、掃描光動畫；手機較舊覺得卡可以關掉</small></span><button class="tg ${animPref() ? 'on' : ''}" id="setAnim"></button></div>
     <div class="switch"><span>拍攝音效<small>快門聲與掃描音效，跟著手機音量（iPhone 開靜音時不會響）</small></span><button class="tg ${settings.sound !== false ? 'on' : ''}" data-k="sound"></button></div>
@@ -5043,8 +5170,8 @@ $('#btnSettings').onclick = () => {
       const st = await aiState(), el = s.querySelector('#aiStat'), up = s.querySelector('#setAiUp');
       if (!el) return;
       const ok = st.model && aiPickEngine(st);
-      el.textContent = !ok ? `即時掃描、高畫質拍照、相簿匯入都自動用 AI 框選。尚未下載 AI 資料（約 ${AI_DL_MB} MB），打開時會詢問下載`
-        : '即時掃描、高畫質拍照、相簿匯入都自動用 AI 框選。AI 資料已下載，離線也能用';
+      el.textContent = !ok ? `即時掃描、高畫質拍照、匯入照片都自動用 AI 框選。尚未下載 AI 資料（約 ${AI_DL_MB} MB），打開時會詢問下載`
+        : '即時掃描、高畫質拍照、匯入照片都自動用 AI 框選。AI 資料已下載，離線也能用';
       if (up) up.style.display = aiUpgradable(st) ? '' : 'none';
       // 6.2：最佳化 AI 效能（沒有隔離或沒有新引擎時兩行都不顯示）
       const can = await aiOptCan(), optd = settings.aiOptV === AI_OPT_V, o = settings.aiOptR;
@@ -5147,7 +5274,7 @@ function openHelp() {
     <h4>三種拍法</h4><ul>
       <li><b>即時掃描</b>：對準樂譜就會自動拍，適合一次拍很多頁。</li>
       <li><b>高畫質拍照</b>：單張拍攝，使用手機相機拍，畫質會比即時掃描更清楚。</li>
-      <li><b>相簿匯入</b>：使用手機相簿中的相片進行編輯。</li></ul>
+      <li><b>匯入</b>：使用手機相簿中的相片，或 PDF 檔（可選擇要匯入的頁面）進行編輯。</li></ul>
     <h4>即時掃描小技巧</h4><ul>
       <li>樂譜放在<b>深色、素面</b>的桌面或布上，框得最準；白桌、床單等淺色或有花紋的背景容易框錯。</li>
       <li>讓紙佔畫面約八分滿，綠框出現後拿穩，看到「✓ 已拍好」就完成；翻頁或換一張紙，會自動拍下一張。</li>
@@ -5161,7 +5288,7 @@ function openHelp() {
       <li>書頁彎曲時切到「曲線」，抓住框線哪裡彎就往哪裡拉，存檔時會自動拉平；點兩下某條邊可以把它拉直。切回「直線」時彎度會保留，方便拖角或整條邊。</li>
       <li>拖動時，畫面的另一角會出現成品預覽，可以邊拉邊確認譜是不是平的；按下方的「成品」可以看大圖。</li>
       <li>框得很不準時，按「AI 框選」讓 AI 重新找紙；書頁的上下邊有彎曲時，AI 會自動貼合彎度。文件頁下方的「✨ AI 框選」可以一次處理全部頁面。</li>
-      <li>即時掃描左上角的「AI」按鈕，或「設定」裡的開關，可以開啟「自動 AI 框選」：即時掃描、高畫質拍照、相簿匯入都會自動用 AI 框好（即時掃描稍後裁切時，按「完成」後一次處理；立即裁切時先框好再進裁切畫面）。</li></ul>
+      <li>即時掃描左上角的「AI」按鈕，或「設定」裡的開關，可以開啟「自動 AI 框選」：即時掃描、高畫質拍照、匯入照片都會自動用 AI 框好（即時掃描稍後裁切時，按「完成」後一次處理；立即裁切時先框好再進裁切畫面）。</li></ul>
     <h4>模式與調整</h4><ul>
       <li>黑白最適合樂譜，灰階、彩色適合有照片或顏色的講義。</li>
       <li>「調整」可以改曝光、濃淡、去雜點等。按住畫面，可以和原本的數值比較。</li>
@@ -6054,6 +6181,7 @@ const CHANGELOG = [
     { t: '手機橫放時可一次顯示兩頁，並可設定左頁及右頁顯示', since: '6.1.2' },
     { t: '導入CPU多核心，最佳化提升AI框選性能（設定中可重新最佳化）。重新開啟 App 後可進行最佳化', since: '6.2' },
     { t: '修正部分 iPhone（iOS 26）使用 AI 框選、精修時閃退', since: '6.2.2' },
+    { t: '「從相簿匯入」改為「匯入」，可以匯入 PDF 檔並選擇要匯入的頁面', since: '6.3' },
   ] },
 ];
 const LOG_KEY = 'cocoscan-log-seen'; // 看過日誌時的 App 版號

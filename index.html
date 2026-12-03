@@ -204,6 +204,14 @@ svg{display:block}
 .navarrow svg{width:22px;height:22px}
 #prevBtn{left:6px}#nextBtn{right:6px}
 .modes{flex:none;display:flex;gap:8px;justify-content:center;padding:10px 10px 4px;background:var(--surface);flex-wrap:wrap}
+.pdfgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:8px;max-height:46vh;overflow-y:auto;padding:2px;-webkit-overflow-scrolling:touch} /* 6.3 PDF 選頁 */
+.pdfp{position:relative;border-radius:8px;border:2px solid transparent;background:var(--surface2);padding:4px 4px 2px;opacity:.45;transition:opacity .15s,border-color .15s}
+.pdfp.on{opacity:1;border-color:var(--caramel)}
+.pdfp .pdfth{display:flex;align-items:center;justify-content:center;aspect-ratio:3/4;overflow:hidden;background:#fff;border-radius:4px}
+.pdfp .pdfth canvas{max-width:100%;max-height:100%;display:block}
+.pdfp b{display:block;font-size:12px;font-weight:600;color:var(--cocoa);padding:2px 0}
+.pdfp.on::after{content:'✓';position:absolute;top:6px;right:6px;width:20px;height:20px;border-radius:50%;background:var(--caramel);color:#fff;font-size:13px;line-height:20px;text-align:center}
+#pdfOk:disabled{opacity:.5}
 .chip{padding:8px 15px;border-radius:20px;background:var(--surface2);color:var(--cocoa);font-size:14px;font-weight:600}
 .chip.on{background:var(--cocoa);color:var(--cream)}
 #viewBusy{position:absolute;right:12px;top:12px;display:none;z-index:3}
@@ -754,7 +762,7 @@ html.ipad{--st:calc(env(safe-area-inset-top,0px) + 24px)}
   <div class="home-donate"><button id="homeDonate">❤ 小額贊助</button></div>
   <div class="home-modes"><div class="mseg" id="homeModes" role="group" aria-label="新頁面模式"></div><button class="spbtn" id="homeSpread" aria-pressed="false" aria-label="雙頁模式"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6.5C10 5 7 4.5 3 5v13c4-.5 7 0 9 1.5 2-1.5 5-2 9-1.5V5c-4-.5-7 0-9 1.5z"/><path d="M12 6.5v13"/></svg>雙頁</button></div><!-- 5.4；6.0 雙頁 -->
   <nav class="actions">
-    <button class="act" data-src="gallery"><span class="c"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.8"/><path d="M21 15l-5-5L5 21"/></svg></span>相簿匯入</button>
+    <button class="act" data-src="gallery"><span class="c"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.8"/><path d="M21 15l-5-5L5 21"/></svg></span>匯入</button>
     <button class="act main" data-src="live"><span class="c"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M7 12h10"/></svg></span>即時掃描</button>
     <button class="act" data-src="camera"><span class="c"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></span>高畫質拍照</button>
   </nav>
@@ -1023,7 +1031,7 @@ html.ipad{--st:calc(env(safe-area-inset-top,0px) + 24px)}
 <div id="busy"><div class="box"><div class="spin"></div><div id="busyMsg">處理中…</div><div id="busyBar"><i></i></div></div></div>
 <div id="toast"></div>
 <input type="file" id="fileCamera" accept="image/*" capture="environment">
-<input type="file" id="fileGallery" accept="image/*" multiple>
+<input type="file" id="fileGallery" accept="image/*,application/pdf,.pdf" multiple>
 
 <script src="lib/Sortable.min.js"></script>
 <script src="app.js"></script>
